@@ -198,7 +198,7 @@ For Windows developers with Rustup and the MSVC C++ build tools / Windows SDK:
 
 ```powershell
 git clone https://github.com/tranhoainam298/fast-desktop-rust.git
-cd fast-desktop
+cd fast-desktop-rust
 rustup toolchain install 1.100.0 --profile minimal
 cargo +1.100.0 test --locked
 cargo +1.100.0 build --release --locked
