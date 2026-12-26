@@ -22,7 +22,7 @@ Use the printed snippet for your supported local MCP client. Existing configurat
 
 ## Observe and act
 
-Call the MCP protocol discovery supported by your client and inspect `tools/list`. For legacy clients, the server's initialize response reports its protocol version; a client may choose a mutually supported version or reject the connection. Do not assume every modern client accepts the legacy handshake. The 2.5.0-alpha.1 source targets legacy 2024-11-05 stdio initialize and modern 2026-07-28 server/discover + required per-request protocolVersion and clientCapabilities metadata. The specified contracts are checked by the non-GUI suite; successful local protocol tests do not imply every real client is compatible. See the exact candidate test evidence before using either mode.
+Call the MCP protocol discovery supported by your client and inspect `tools/list`. For legacy clients, the server's initialize response reports its protocol version; a client may choose a mutually supported version or reject the connection. Do not assume every modern client accepts the legacy handshake. The Rust source targets legacy 2024-11-05 stdio initialize and modern 2026-07-28 server/discover + required per-request protocolVersion and clientCapabilities metadata. The specified contracts are checked by the non-GUI suite; successful local protocol tests do not imply every real client is compatible. See the exact candidate test evidence before using either mode.
 
 Start with the status/list operation. Check the intended target and all action arguments before mutating input. For images, request an explicit unique foreground window target, or explicitly choose fullscreen only when that scope is authorized; omitted target is invalid. Protect generated files and use the allowed local screenshot directory. Do not automate sensitive dialogs without the user's authorization.
 
@@ -58,7 +58,7 @@ pwsh -File dist/scripts/doctor.ps1 -ExePath $BINARY
 
 It reports the selected binary's SHA-256, Windows architecture, and whether its daemon responds (including version and advertised action capabilities when available). It does not start a daemon, edit client settings, print window titles, or capture the screen. Exit 0 means the status probe succeeded; a nonzero exit includes a next step. A responding daemon is not proof that a particular client is connected or that input is authorized.
 
-### Agent workflow: observe → confirm → act → verify
+### Agent workflow: observe â†’ confirm â†’ act â†’ verify
 
 - Discover live schemas; use status and list windows to identify the intended target.
 - Focus only the intended window, if needed. Require the exact verified result and refresh after changed titles or popups.

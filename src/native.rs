@@ -62,8 +62,13 @@ fn geometry(hwnd:HWND)->Option<(i32,i32,i32,i32)> {
 fn matches(w:&Window)->bool {unsafe {IsWindow(Some(w.handle())).as_bool() && IsWindowVisible(w.handle()).as_bool() && pid(w.handle())==w.pid && w.pid!=0}}
 pub fn still_foreground(w:&Window)->bool {unsafe {matches(w) && GetForegroundWindow()==w.handle() && !IsIconic(w.handle()).as_bool()}}
 fn window_geometry(w:&Window)->bool {geometry(w.handle())==Some((w.x,w.y,w.width,w.height))}
+struct WindowEnumeration { windows:Vec<Window>, wanted:Option<HWND> }
 unsafe extern "system" fn enum_cb(hwnd:HWND,param:LPARAM)->BOOL {
     unsafe {
+        let enumeration=&mut *(param.0 as *mut WindowEnumeration);
+        // Exact selectors still enumerate the authorized desktop to establish
+        // membership, but do not query titles/classes/bounds of unrelated apps.
+        if enumeration.wanted.is_some_and(|w|w!=hwnd){return BOOL(1)}
         if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool(){return BOOL(1)}
         let mut title=[0u16;512]; let mut class=[0u16;256];
         let n=GetWindowTextW(hwnd,&mut title);if n<=0{return BOOL(1)}
@@ -73,23 +78,23 @@ unsafe extern "system" fn enum_cb(hwnd:HWND,param:LPARAM)->BOOL {
             if width<=30 || height<=30{return BOOL(1)}
             let title=String::from_utf16_lossy(&title[..n as usize]);
             if title.trim().is_empty(){return BOOL(1)}
-            let list=&mut *(param.0 as *mut Vec<Window>);
-            list.push(Window{hwnd:hwnd.0 as usize as i64,pid:p,x,y,width,height,title,
+            enumeration.windows.push(Window{hwnd:hwnd.0 as usize as i64,pid:p,x,y,width,height,title,
                 class_name:String::from_utf16_lossy(&class[..cn as usize]),
                 foreground:GetForegroundWindow()==hwnd,minimized:IsIconic(hwnd).as_bool()});
         }
         BOOL(1)
     }
 }
-fn list_windows()->Result<Vec<Window>,String>{
+fn list_windows()->Result<Vec<Window>,String>{list_windows_filtered(None)}
+fn list_windows_filtered(wanted:Option<HWND>)->Result<Vec<Window>,String>{
     if !authorized(){return Err("DESKTOP_UNAVAILABLE".into())}
-    let mut out=Vec::new();
+    let mut out=WindowEnumeration{windows:Vec::new(),wanted};
     unsafe {
         let desk=GetThreadDesktop(GetCurrentThreadId()).map_err(|_|"DESKTOP_UNAVAILABLE")?;
-        EnumDesktopWindows(Some(desk),Some(enum_cb),LPARAM((&mut out as *mut Vec<Window>) as isize))
+        EnumDesktopWindows(Some(desk),Some(enum_cb),LPARAM((&mut out as *mut WindowEnumeration) as isize))
             .map_err(|_|"DESKTOP_ENUMERATION_FAILED")?;
     }
-    Ok(out)
+    Ok(out.windows)
 }
 fn parse_window_identity(query:&str)->Result<Option<(i64,u32)>,String>{
     let Some(id)=query.strip_prefix("hwnd:") else{return Ok(None)};
@@ -102,11 +107,12 @@ fn parse_window_identity(query:&str)->Result<Option<(i64,u32)>,String>{
 }
 pub fn find_window(query:&str,exact:bool)->Result<Window,String> {
     if query.trim().is_empty(){return Err("INVALID_TARGET".into())}
-    let query=query.to_lowercase();let identity=parse_window_identity(&query)?;let list=list_windows()?;
+    let query=query.to_lowercase();let identity=parse_window_identity(&query)?;
     if let Some((hwnd,pid))=identity {
-        return list.into_iter().find(|w|w.hwnd==hwnd&&w.pid==pid).ok_or_else(||"TARGET_NOT_FOUND".into());
+        let requested=HWND(hwnd as usize as *mut c_void);
+        return list_windows_filtered(Some(requested))?.into_iter().find(|w|w.hwnd==hwnd&&w.pid==pid).ok_or_else(||"TARGET_NOT_FOUND".into());
     }
-
+    let list=list_windows()?;
     for kind in 0..if exact{2}else{3} {
         let mut found=list.iter().filter(|w| match kind {
             0=>w.title.to_lowercase()==query,1=>w.class_name.to_lowercase()==query,
@@ -118,7 +124,7 @@ pub fn find_window(query:&str,exact:bool)->Result<Window,String> {
 }
 fn target(args:&Value)->Result<Window,String> {
     let w=if let Some(q)=args.get("target").and_then(Value::as_str){find_window(q,false)?}
-    else {let hwnd=unsafe{GetForegroundWindow()};list_windows()?.into_iter().find(|w|w.handle()==hwnd).ok_or("TARGET_NOT_FOREGROUND")?};
+    else {let hwnd=unsafe{GetForegroundWindow()};list_windows_filtered(Some(hwnd))?.into_iter().find(|w|w.handle()==hwnd).ok_or("TARGET_NOT_FOREGROUND")?};
     if still_foreground(&w){Ok(w)}else{Err("TARGET_NOT_FOREGROUND".into())}
 }
 fn guard(ctx:&Context)->Result<(),String>{

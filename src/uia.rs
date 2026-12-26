@@ -1,8 +1,8 @@
 use std::{io::{Read,Write}, process::{Child,Command,Stdio}, sync::{Mutex,atomic::{AtomicBool,Ordering},mpsc}, thread,time::{Duration,Instant}};
-use std::os::windows::process::CommandExt;
+use std::os::windows::{process::CommandExt,io::{AsRawHandle,FromRawHandle,OwnedHandle}};
 use serde_json::{Value,json};
 use windows::{core::Interface, Win32::{
-    Foundation::{HWND,RECT}, System::{Com::*,SystemInformation::GetSystemTime},
+    Foundation::{HANDLE,HWND,RECT}, System::{Com::*,JobObjects::*,SystemInformation::GetSystemTime},
     UI::{Accessibility::*,WindowsAndMessaging::*}
 }};
 use crate::{common::{self,Context},native};
@@ -12,6 +12,118 @@ use crate::{common::{self,Context},native};
 // dispatch another action. The main ActionRouter must consult this state.
 static QUARANTINED:AtomicBool=AtomicBool::new(false);
 static WORKER:Mutex<Option<Child>>=Mutex::new(None);
+// Only observation may reuse an isolated child. Mutating UIA requests retain
+// one-shot process isolation and never use this channel.
+const OBSERVER_MAX_REQUESTS:usize=128;
+const OBSERVER_MAX_AGE:Duration=Duration::from_secs(60);
+type ObserverJob=(String,mpsc::SyncSender<Option<Value>>);
+struct Observer {
+    child:Option<Child>,
+    _job:OwnedHandle,
+    jobs:mpsc::SyncSender<ObserverJob>,
+    born:Instant,
+    requests:usize,
+}
+static OBSERVER:Mutex<Option<Observer>>=Mutex::new(None);
+
+// The private inherited stdio protocol is length-prefixed and bounded before
+// allocating. EOF or erroneous framing terminates the worker, not a retry.
+fn read_frame(mut r:impl Read)->std::io::Result<Vec<u8>> {
+    let mut header=[0u8;4];
+    r.read_exact(&mut header)?;
+    let n=u32::from_le_bytes(header) as usize;
+    if n==0||n>common::MAX_FRAME {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid worker frame"));
+    }
+    let mut v=vec![0;n];
+    r.read_exact(&mut v)?;
+    Ok(v)
+}
+fn write_frame(mut w:impl Write,data:&[u8])->std::io::Result<()> {
+    if data.is_empty()||data.len()>common::MAX_FRAME {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid worker frame"));
+    }
+    w.write_all(&(data.len() as u32).to_le_bytes())?;
+    w.write_all(data)?;
+    w.flush()
+}
+fn open_observer()->Option<Observer> {
+    // A private non-inherited job handle ensures the read-only child cannot
+    // outlive its parent even if the parent crashes while a provider is hung.
+    let job=unsafe{CreateJobObjectW(None,windows::core::PCWSTR::null())}.ok()?;
+    let job=unsafe{OwnedHandle::from_raw_handle(job.0)};
+    let mut limits=JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    unsafe{SetInformationJobObject(HANDLE(job.as_raw_handle()),JobObjectExtendedLimitInformation,
+        (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),std::mem::size_of_val(&limits) as u32)}.ok()?;
+    let exe=std::env::current_exe().ok()?;
+    let mut child=Command::new(exe).arg("uia-observer-server").stdin(Stdio::piped()).stdout(Stdio::piped())
+        .stderr(Stdio::null()).creation_flags(0x08000000).spawn().ok()?;
+    if unsafe{AssignProcessToJobObject(HANDLE(job.as_raw_handle()),HANDLE(child.as_raw_handle()))}.is_err(){
+        // No request was sent. If nesting is forbidden, use the old isolated
+        // one-shot path, but only after confirming the unused child has exited.
+        let mut child=Some(child);
+        if finish_worker(&mut child){return None;}
+        let (jobs,_rx)=mpsc::sync_channel(1);
+        return Some(Observer{child,_job:job,jobs,born:Instant::now(),requests:0});
+    }
+    let mut input=child.stdin.take().expect("piped stdin");
+    let mut output=child.stdout.take().expect("piped stdout");
+    let (jobs,rx)=mpsc::sync_channel::<ObserverJob>(1);
+    thread::spawn(move || {
+        while let Ok((request,reply))=rx.recv() {
+            let result=(||->Option<Value>{
+                write_frame(&mut input,request.as_bytes()).ok()?;
+                serde_json::from_slice(&read_frame(&mut output).ok()?).ok()
+            })();
+            let failed=result.is_none();
+            let _=reply.send(result);
+            if failed {break;}
+        }
+    });
+    Some(Observer{child:Some(child),_job:job,jobs,born:Instant::now(),requests:0})
+}
+fn close_observer(slot:&mut Option<Observer>)->bool {
+    if let Some(observer)=slot.as_mut(){
+        if !finish_worker(&mut observer.child){return false;}
+    }
+    *slot=None;
+    true
+}
+fn observe(req:&Value,ctx:&Context,deadline:Instant,one_shot_slot:&mut Option<Child>)->Option<Value> {
+    let Ok(mut slot)=OBSERVER.lock() else {QUARANTINED.store(true,Ordering::Release);return None;};
+    if is_quarantined(){return None;}
+    let retire=slot.as_mut().is_some_and(|o|o.requests>=OBSERVER_MAX_REQUESTS||
+        o.born.elapsed()>=OBSERVER_MAX_AGE||
+        !matches!(o.child.as_mut().map(Child::try_wait),Some(Ok(None))));
+    if retire&&!close_observer(&mut slot){return None;}
+    if ctx.expired()||Instant::now()>=deadline{return None;}
+    if slot.is_none(){*slot=open_observer();}
+    if is_quarantined(){return None;}
+    // Only a pre-dispatch setup failure can fall back. No retry after I/O.
+    if slot.is_none(){return one_shot(one_shot_slot,req,ctx,deadline);}
+    let o=slot.as_mut()?;
+    let (tx,rx)=mpsc::sync_channel(1);
+    // No waiting queue beyond the daemon's serialized action lane.
+    if o.jobs.try_send((req.to_string(),tx)).is_err(){close_observer(&mut slot);return None;}
+    o.requests+=1;
+    let reply=loop {
+        let left=deadline.saturating_duration_since(Instant::now());
+        if ctx.expired()||left.is_zero(){break None;}
+        match rx.recv_timeout(left.min(Duration::from_millis(10))) {
+            Ok(v)=>break v,
+            Err(mpsc::RecvTimeoutError::Timeout)=>{},
+            Err(_)=>break None
+        }
+    };
+    // Discard even a well-framed failure and never repeat an uncertain request.
+    // A timed-out child must be dead before subsequent desktop actions proceed.
+    if ctx.expired()||Instant::now()>=deadline||!reply.as_ref().is_some_and(|v|v["status"]=="VERIFIED"){
+        if !close_observer(&mut slot){return None;}
+        return None;
+    }
+    reply
+}
 pub fn is_quarantined()->bool{QUARANTINED.load(Ordering::Acquire)}
 
 fn finish_worker(slot:&mut Option<Child>)->bool {
@@ -78,9 +190,31 @@ pub fn execute(action:&str,args:&Value,ctx:&Context)->Value {
     let deadline=ctx.deadline.min(start+Duration::from_millis(ms as u64));
     let remaining=deadline.saturating_duration_since(Instant::now()).as_millis();
     if ctx.expired()||remaining==0{return common::timeout(action,false);}
-    let Ok(exe)=std::env::current_exe() else{return worker_failure(action,start,"WORKER_ERROR")};
     let req=json!({"action":action,"hwnd":w.hwnd,"pid":w.pid,"bounds":rect_json(&rect),"element":element,"maxNodes":max_nodes,"maxDepth":max_depth,"timeoutMs":remaining.min(1500)});
-    let Ok(child)=Command::new(exe).arg("uia-worker-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x08000000).spawn() else{return worker_failure(action,start,"WORKER_ERROR")};
+    // Observation can reuse a private read-only process; clicks are still one-shot.
+    let reply=if inspect {observe(&req,ctx,deadline,&mut slot)} else {one_shot(&mut slot,&req,ctx,deadline)};
+    let Some(reply)=reply else{return if inspect{observation_failure(action,start)}else{unknown(action,start)};};
+    if inspect {
+        if ctx.expired()||Instant::now()>=deadline||!rect_for(w.hwnd,w.pid).is_some_and(|r|same_rect(&r,&rect)){
+            if let Ok(mut observer)=OBSERVER.lock(){close_observer(&mut observer);}
+            return caller_failure(action,start,"TARGET_CHANGED")
+        }
+        if reply["status"]=="VERIFIED"&&reply["details"]["hwnd"]==w.hwnd&&reply["details"]["processId"]==w.pid&&reply["details"]["bounds"]==rect_json(&rect){
+            return common::result(action,"VERIFIED",None,"Bounded observation; not proof of clickability.",start.elapsed(),Some(reply["details"].clone()))
+        }
+        if let Ok(mut observer)=OBSERVER.lock(){close_observer(&mut observer);}
+        return observation_failure(action,start)
+    }
+    match reply["status"].as_str() {
+        Some("DISPATCHED")=>common::result(action,"DISPATCHED",None,"UI Automation action dispatched.",start.elapsed(),None),
+        Some("FAILED")=>worker_failure(action,start,reply["errorCode"].as_str().unwrap_or("WORKER_ERROR")),
+        _=>unknown(action,start)
+    }
+}
+
+fn one_shot(slot:&mut Option<Child>,req:&Value,ctx:&Context,deadline:Instant)->Option<Value> {
+    let Ok(exe)=std::env::current_exe() else{return None};
+    let Ok(child)=Command::new(exe).arg("uia-worker-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x08000000).spawn() else{return None};
     *slot=Some(child);
     let stdin=slot.as_mut().unwrap().stdin.take();
     let stdout=slot.as_mut().unwrap().stdout.take();
@@ -108,22 +242,8 @@ pub fn execute(action:&str,args:&Value,ctx:&Context)->Value {
             Err(_)=>break None
         }
     };
-    if !finish_worker(&mut slot){return if inspect{observation_failure(action,start)}else{unknown(action,start)};}
-    let Some(reply)=reply else{return if inspect{observation_failure(action,start)}else{unknown(action,start)};};
-    if inspect {
-        if ctx.expired()||Instant::now()>=deadline||!rect_for(w.hwnd,w.pid).is_some_and(|r|same_rect(&r,&rect)){
-            return caller_failure(action,start,"TARGET_CHANGED")
-        }
-        if reply["status"]=="VERIFIED"&&reply["details"]["hwnd"]==w.hwnd&&reply["details"]["processId"]==w.pid&&reply["details"]["bounds"]==rect_json(&rect){
-            return common::result(action,"VERIFIED",None,"Bounded observation; not proof of clickability.",start.elapsed(),Some(reply["details"].clone()))
-        }
-        return observation_failure(action,start)
-    }
-    match reply["status"].as_str() {
-        Some("DISPATCHED")=>common::result(action,"DISPATCHED",None,"UI Automation action dispatched.",start.elapsed(),None),
-        Some("FAILED")=>worker_failure(action,start,reply["errorCode"].as_str().unwrap_or("WORKER_ERROR")),
-        _=>unknown(action,start)
-    }
+    if !finish_worker(slot){return None;}
+    reply
 }
 
 struct ComGuard;
@@ -228,7 +348,14 @@ fn type_name(t:UIA_CONTROLTYPE_ID)->String{
     let n=match t.0{50000=>"Button",50001=>"Calendar",50002=>"CheckBox",50003=>"ComboBox",50004=>"Edit",50005=>"Hyperlink",50006=>"Image",50007=>"ListItem",50008=>"List",50009=>"Menu",50010=>"MenuBar",50011=>"MenuItem",50012=>"ProgressBar",50013=>"RadioButton",50014=>"ScrollBar",50015=>"Slider",50016=>"Spinner",50017=>"StatusBar",50018=>"Tab",50019=>"TabItem",50020=>"Text",50021=>"ToolBar",50022=>"ToolTip",50023=>"Tree",50024=>"TreeItem",50025=>"Custom",50026=>"Group",50027=>"Thumb",50028=>"DataGrid",50029=>"DataItem",50030=>"Document",50031=>"SplitButton",50032=>"Window",50033=>"Pane",50034=>"Header",50035=>"HeaderItem",50036=>"Table",50037=>"TitleBar",50038=>"Separator",50039=>"SemanticZoom",50040=>"AppBar",_=>"Unknown"};
     format!("ControlType.{n}")
 }
+struct AutomationSession {
+    automation:IUIAutomation,
+    _com:ComGuard,
+}
 fn worker_request(v:&Value)->Result<Value,&'static str>{
+    worker_request_session(v,&mut None)
+}
+fn worker_request_session(v:&Value,session:&mut Option<AutomationSession>)->Result<Value,&'static str>{
     let started=Instant::now();
     let action=v["action"].as_str().ok_or("INVALID_WORKER_CONTEXT")?;
     let inspect=action=="inspect_window";
@@ -242,11 +369,15 @@ fn worker_request(v:&Value)->Result<Value,&'static str>{
     if !inspect&&(selector.trim().is_empty()||selector.encode_utf16().count()>512){return Err("INVALID_WORKER_CONTEXT")}
     let rect=rect_for(hwnd,pid).ok_or("TARGET_UNAVAILABLE")?;
     if v["bounds"]!=rect_json(&rect){return Err("TARGET_CHANGED")}
-    let _com=init_com().map_err(|_|"UIA_EXCEPTION")?;
-    let automation:IUIAutomation=unsafe{CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER)}.map_err(|_|"UIA_EXCEPTION")?;
+    if session.is_none(){
+        let com=init_com().map_err(|_|"UIA_EXCEPTION")?;
+        let automation:IUIAutomation=unsafe{CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER)}.map_err(|_|"UIA_EXCEPTION")?;
+        *session=Some(AutomationSession{automation,_com:com});
+    }
+    let automation=&session.as_ref().expect("initialized COM session").automation;
     let root=unsafe{automation.ElementFromHandle(HWND(hwnd as *mut _))}.map_err(|_|"AUTOMATION_ELEMENT_NULL")?;
     let walker=unsafe{automation.RawViewWalker()}.map_err(|_|"UIA_EXCEPTION")?;
-    let mut scan=Scan{hwnd,pid,rect,deadline:started+Duration::from_millis(timeout),root:&root,automation:&automation,walker,
+    let mut scan=Scan{hwnd,pid,rect,deadline:started+Duration::from_millis(timeout),root:&root,automation,walker,
         visited:0,cap:if inspect{max_nodes}else{4096},depth_cap:if inspect{max_depth}else{128},limited:false,inspect,selector:selector.to_string(),names:vec![],ids:vec![],nodes:vec![]};
     scan.walk(root.clone(),0,None)?;
     scan.check()?;
@@ -279,9 +410,38 @@ pub fn worker_main()->i32 {
     0
 }
 
+// Reuse COM only, not window handles, tree nodes, selectors, or snapshots.
+// Revalidate the authorized desktop/foreground identity for EVERY request.
+pub fn observer_main()->i32 {
+    let mut input=std::io::stdin().lock();
+    let mut output=std::io::stdout().lock();
+    let mut session=None;
+    for _ in 0..OBSERVER_MAX_REQUESTS {
+        let Ok(bytes)=read_frame(&mut input) else{return 0};
+        let Ok(v)=serde_json::from_slice::<Value>(&bytes) else{return 1};
+        if !native::authorized()||v["action"]!="inspect_window"{return 1;}
+        let result=worker_request_session(&v,&mut session).unwrap_or_else(failed);
+        if write_frame(&mut output,result.to_string().as_bytes()).is_err(){return 1;}
+        if result["status"]!="VERIFIED"{return 0;}
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]fn worker_frames_are_bounded(){
+        let mut bytes=vec![];
+        write_frame(&mut bytes,b"one").unwrap();
+        write_frame(&mut bytes,b"two").unwrap();
+        let mut cursor=std::io::Cursor::new(bytes);
+        assert_eq!(read_frame(&mut cursor).unwrap(),b"one");
+        assert_eq!(read_frame(&mut cursor).unwrap(),b"two");
+        assert!(read_frame(&mut cursor).is_err());
+        assert!(read_frame(&((common::MAX_FRAME+1) as u32).to_le_bytes()[..]).is_err());
+        assert!(read_frame(&[3u8,0,0,0,1][..]).is_err());
+        assert!(write_frame(vec![],b"").is_err());
+    }
     #[test]fn private_noninteractive_labels_omitted(){for t in [50004,50020,50025,50030]{assert!(!labelled(UIA_CONTROLTYPE_ID(t)));}}
     #[test]fn label_bounds(){assert_eq!(safe_label("  "),None);assert_eq!(safe_label(&"x".repeat(257)),None);assert_eq!(safe_label("Button"),Some("Button"));}
     #[test]fn malformed_worker_rejected_prior_to_native_access(){assert_eq!(worker_request(&json!({})).unwrap_err(),"INVALID_WORKER_CONTEXT");assert_eq!(worker_request(&json!({"action":"click"})).unwrap_err(),"INVALID_WORKER_CONTEXT");}

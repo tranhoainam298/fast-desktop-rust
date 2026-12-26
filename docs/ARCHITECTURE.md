@@ -4,8 +4,8 @@ One native Windows x64 executable runs as a local stdio MCP bridge, explicitly l
 
 - `src/mcp.rs`: legacy/modern JSON-RPC discovery, schema validation, bounded input frames and deadlines; cached immutable tools/list results.
 - `src/ipc.rs`: user/session-scoped native named pipe, peer identity checks, local-only ACL and bounded queue, overlapped cancellable I/O. Actual desktop dispatch is serialized across clients.
-- `src/native.rs`: live foreground, window identity, geometry and modifier checks, Win32 keyboard/mouse dispatch, explicit `hwnd:<Hwnd>:<ProcessId>` targeting, scroll/drag/swipe and browser navigation. Input settling is intentional where measured app compatibility requires it.
-- `src/uia.rs`: bounded read-only tree inspection and eligible control invocation via one-shot isolated COM worker. On an unconfirmed worker exit, desktop actions are quarantined; no automatic replay of uncertain side effects.
+- `src/native.rs`: live foreground, window identity, geometry and modifier checks, Win32 keyboard/mouse dispatch, explicit `hwnd:<Hwnd>:<ProcessId>` targeting (filtered enumeration on the authorized desktop), scroll/drag/swipe and browser navigation. Input settling is intentional where measured app compatibility requires it.
+- `src/uia.rs`: bounded read-only tree inspection and eligible control invocation via a reusable isolated read-only COM observer and a separate one-shot invocation worker. The observer uses bounded framed stdio and a private kill-on-close Windows Job Object; it recreates the root/control tree on every request and recycles after 128 requests or before reuse after 60 seconds. Timeouts terminate it before the next desktop action. If protected worker setup is unavailable, observation can fall back to one-shot only before sending the request. On an unconfirmed worker exit, desktop actions are quarantined; no automatic replay of uncertain side effects.
 - `src/capture.rs`: GDI visible-screen capture and PNG resizing, explicit target and bounded output, destination path and collision checks.
 - `src/common.rs`, `src/main.rs`: common result/status/version contract, CLI and daemon dispatch.
 

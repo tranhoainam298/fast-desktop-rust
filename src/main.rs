@@ -118,6 +118,7 @@ fn main()->ExitCode {
         None|Some("--mcp"|"serve")=>{mcp::run_mcp();ExitCode::SUCCESS},
         Some("--ipc-self-test")=>ExitCode::from(if ipc::self_test()==0 {0}else{1}),
         Some("--pipe-name")=>match ipc::pipe_name(){Ok(s)=>{println!("{s}");ExitCode::SUCCESS},Err(e)=>cli_error(&e)},
+        Some("uia-observer-server")=>ExitCode::from(if uia::observer_main()==0{0}else{1}),
         Some("uia-worker-server")=>{
             if !native::authorized(){eprintln!("UIA worker requires the authorized interactive desktop.");return ExitCode::FAILURE}
             ExitCode::from(if uia::worker_main()==0{0}else{1})

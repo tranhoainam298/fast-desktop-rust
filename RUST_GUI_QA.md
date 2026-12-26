@@ -1,4 +1,48 @@
-# Rust verification: 2.5.0-alpha.1
+# Rust verification: 2.5.0-alpha.2 and historical alpha.1
+
+
+## Alpha.2 released candidate â€” warm Rust observer
+
+Native Windows x64 executable SHA-256:
+`2bfc55ad8c125bd7f89f2866088f151852ac7c0d0139b8c4a62a96982cf89ed9`
+(1,353,728 bytes). Alpha.1 baseline executable:
+`53b88be6a8af088364d6e836122b7bc535c5bb86e4216d1c121ee0321a3ad5c1`.
+
+Same Windows computer and disposable WinForms fixture, 30 warm MCP round trips
+per condition, distinct fresh fixture runs. Exact HWND/PID and title runs are
+reported separately. Cold is one first observation, not a population median.
+
+| UIA workload | Alpha.1 p50/p95 | Alpha.2 p50/p95 | Speedup p50 |
+|---|---:|---:|---:|
+| Warm title | 112.49 / 139.13 ms | 41.57 / 56.63 ms | 2.71x |
+| Warm HWND/PID | 85.04 / 91.02 ms | 39.35 / 49.62 ms | 2.16x |
+| Cold title (single) | 118.94 ms | 115.68 ms | â€” |
+| Cold HWND/PID (single) | 110.17 ms | 136.41 ms | â€” |
+
+Warm observer checks: 15/15 (including actual process reuse, request-count
+recycle, killed worker recovery, timeout termination, fresh observation after
+timeout, cross-client effect and no worker left after daemon exit). A
+deliberately suspended **owned** child returned observation unavailable in
+308.15 ms with a 300 ms deadline, and the following fresh request worked.
+The separate title-based smoke passed 9/9. Both tests excluded synthetic
+password/edit canaries, rejected minimized/background targets, and verified
+exactly one control invocation. No tree or window-state caching.
+
+Non-GUI exact candidate: 14/14 source unit tests, 24/24 MCP contracts,
+316/316 invalid arguments, 840/840 isolated IPC assertions, 3 SDK smoke
+checks and 800/800 SDK concurrent list requests. Native PE and embedded-path
+privacy tests passed. Three fresh owned WinForms gesture runs passed 66/66
+checks (same fixture source compiled for locally installed .NET 9 for QA only).
+Chrome and Edge disposable loopback browser checks passed 5/5 each;
+Notepad and Explorer independent scratch state, Word and Excel independent
+document checks passed; Calculator screenshot independently showed 78.
+No personal browser profile or original document was used for these tests.
+
+Warm local MCP protocol A/B, 750 timed requests each (three alternating runs):
+alpha.1 tools/list p50/p95 0.0791/0.1217 ms; alpha.2 0.08215/0.1306 ms.
+Ping p50/p95 0.0379/0.0663 ms versus 0.0391/0.0638 ms. No meaningful protocol
+speedup is claimed for the change: the new optimization targets UIA.
+Actual user/app and end-to-end latency vary.
 
 ## Reviewed experimental build (desktop benchmarks)
 

@@ -78,3 +78,19 @@ python -B tests/test_manual_desktop_apps.py --ack-visible-demo --exe artifacts/l
 Optional Office smoke requires locally installed Word/Excel and existing python-docx/openpyxl packages. It creates two new test documents and independently verifies saved values: use `tests/test_manual_office.py --ack-visible-demo --exe <candidate.exe> --office-dir <office-install-directory> --evidence <fresh-json>`. These are exploratory app compatibility checks, not universal UIA certification. If Calculator captures a targeted image, review it locally and clean only that unique test PNG; do not share raw desktop captures.
 
 The .NET 10 SDK is required only to build optional WinForms **test fixtures**; it is not needed to run the standalone Rust product. `--identity-selector` and `--identity-target` exercise the Rust HWND/PID targeting and mismatched-PID refusal. `test_manual_public_sites.py` visits public pages in a fresh disposable Chrome profile; it does not sign in or write account data.
+
+### Alpha.2 warm observer regression
+
+For an authorized disposable fixture only, with the optional QA-only `psutil` package installed:
+
+```powershell
+python -B tests/test_manual_observe.py --ack-visible-demo --exact-selector --check-warm-worker --exe <alpha2-executable> --evidence <new-json>
+```
+
+The suite checks retained PID, 128-request recycling, simulated child exit,
+deadline termination of the explicitly identified owned child, no orphan after
+daemon exit, and a fresh post-click observation from another MCP client. It
+records 30 warm round trips and the first cold request separately. No product
+runtime dependency on Python, psutil or .NET is introduced. For a baseline
+alpha.1 binary omit `--check-warm-worker`; keep the exact-selector setting
+identical. Use a separate evidence file per run.

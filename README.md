@@ -7,7 +7,7 @@
 <p align="center"><strong>Real Windows control for AI agents. Native Rust. One executable.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/tranhoainam298/fast-desktop-rust/releases/tag/v2.5.0-alpha.1"><img alt="Download Windows preview" src="https://img.shields.io/badge/Download-Windows%20x64-0078D4?style=for-the-badge"></a>
+  <a href="https://github.com/tranhoainam298/fast-desktop-rust/releases/tag/v2.5.0-alpha.2"><img alt="Download Windows preview" src="https://img.shields.io/badge/Download-Windows%20x64-0078D4?style=for-the-badge"></a>
   <a href="https://github.com/tranhoainam298/fast-desktop-rust/actions/workflows/windows-ci.yml"><img alt="Windows CI" src="https://github.com/tranhoainam298/fast-desktop-rust/actions/workflows/windows-ci.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge"></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-native-CE422B?style=for-the-badge">
@@ -24,17 +24,19 @@
 
 Fast Desktop turns a trusted local **Model Context Protocol (MCP)** client into a native Windows desktop automation agent. Inspect accessible controls, click and type, navigate applications, and verify what actually changed. No .NET runtime, cloud desktop or Fast Desktop API key is required.
 
-> **2.5.0-alpha.1 / Windows x64.** The Rust edition has passed controlled protocol and live desktop checks. It remains a preview, not a stable security certification.
+> **2.5.0-alpha.2 / Windows x64.** The Rust edition has passed controlled protocol and live desktop checks. It remains a preview, not a stable security certification.
 
 ## Why Fast Desktop?
 
 ### Native Rust, small deployment
 
-A single native executable connects MCP to Win32, GDI and Windows UI Automation. No Electron shell, Python runtime or .NET installation is needed to run Fast Desktop itself. The tested standalone binary was approximately **1.26 MiB**. A local client can connect over stdio while the explicitly started daemon handles desktop operations.
+A single native executable connects MCP to Win32, GDI and Windows UI Automation. No Electron shell, Python runtime or .NET installation is needed to run Fast Desktop itself. The standalone executable is approximately **1.29 MiB**. A local client can connect over stdio while the explicitly started daemon handles desktop operations.
 
 ### Fast by design, with concrete measurements
 
 The Rust implementation caches immutable tool schemas and avoids repeated serialization work. On the measured sequential tools/list workload, the median protocol request was **0.078 ms**, versus **0.209 ms** in the earlier C# build. That is **2.69x** faster for this benchmark, not a blanket speed claim. Desktop/provider latency and model reasoning still matter.
+
+**New in alpha.2:** a warm, isolated Rust UIA observer reuses its COM session without caching any window snapshots. On the same controlled Windows fixture, median title-based observation fell from **112.49 ms to 41.57 ms (2.71x)**; exact HWND/PID observation fell from **85.04 ms to 39.35 ms (2.16x)**. A stuck observer is terminated and replaced on the next request; control invocation remains isolated and one-shot.
 
 ### Observe controls, not just pixels
 
@@ -76,7 +78,7 @@ to inspect an authorized test window.
 
 ### Manual: download, connect, run
 
-**1.** Download the [Windows x64 ZIP](https://github.com/tranhoainam298/fast-desktop-rust/releases/download/v2.5.0-alpha.1/fast-desktop-windows-x64.zip) and [SHA-256 checksum](https://github.com/tranhoainam298/fast-desktop-rust/releases/download/v2.5.0-alpha.1/SHA256SUMS.txt). Compare the downloaded ZIP's SHA-256 with the published checksum before extracting. Use a fresh folder, for example `%LOCALAPPDATA%\Programs\FastDesktop\rust-preview`.
+**1.** Download the [Windows x64 ZIP](https://github.com/tranhoainam298/fast-desktop-rust/releases/download/v2.5.0-alpha.2/fast-desktop-windows-x64.zip) and [SHA-256 checksum](https://github.com/tranhoainam298/fast-desktop-rust/releases/download/v2.5.0-alpha.2/SHA256SUMS.txt). Compare the downloaded ZIP's SHA-256 with the published checksum before extracting. Use a fresh folder, for example `%LOCALAPPDATA%\Programs\FastDesktop\rust-preview`.
 
 ```powershell
 Get-FileHash .\fast-desktop-windows-x64.zip -Algorithm SHA256
@@ -161,19 +163,21 @@ Actual Windows x64 results from the tested Rust candidate (see [exact-hash verif
 
 | Workload | Result |
 | :--- | ---: |
-| Warm sequential MCP tools/list, median | **0.078 ms** |
-| Same workload vs previous C# median (0.209 ms) | **2.69x faster** |
-| Warm UIA observation, median round-trip | **93.3 ms** |
+| Warm sequential MCP tools/list, alpha.2 median | **0.082 ms** |
+| Historical Rust/C# tools/list A/B (0.078 vs 0.209 ms) | **2.69x faster** |
+| Warm UIA observation, title / exact HWND+PID (alpha.2) | **41.57 / 39.35 ms** |
+| UIA speedup vs alpha.1, title / exact HWND+PID | **2.71x / 2.16x** |
+| Simulated hung observer, 300 ms timeout | **308 ms**, recovered |
 | Protocol contracts | **24/24** |
 | Deliberately invalid MCP arguments rejected | **316/316** |
 | Isolated IPC self-test repeats | **840/840 assertions** |
 | Concurrent SDK listTools requests | **800/800** |
 | Three fresh owned GUI fixture runs | **66/66 checks** |
-| Two-client UIA observation / effect | **9/9** |
+| Warm observer, timeout, recovery, and cross-client checks (alpha.2) | **15/15** |
 
-The live app benchmarks above are from the experimental binary identified in the linked report. The exact release executable independently passed 66/66 fresh GUI fixture checks, and the same non-GUI regression suite. The warm protocol benchmark is **not** desktop action or model latency. The tested one-shot Rust UIA worker is slower than the earlier C# worker on this fixture; input settling trades some latency for reliability.
+UIA timings compare exact released binaries on a disposable WinForms fixture, 30 warm observations per run, with no snapshot cache. The original C# comparison is historical and protocol-only. Cold UIA startup still varies; the speedup applies to repeated observations, not every physical gesture or end-to-end AI reasoning. See the [verification report](RUST_GUI_QA.md) for hardware-independent scope, exact hashes and test counts.
 
-**Real-app checks:** Chrome, Edge, Notepad, File Explorer, Calculator, Word, Excel, VS Code and WinForms. Scratch inputs and saved documents were checked independently; browser navigation and scrolling were exercised in disposable sessions. Full cross-account/session, multi-monitor and adversarial GUI tests remain open.
+**Alpha.2 real-app checks:** Chrome, Edge, Notepad, File Explorer, Calculator, Word, Excel and WinForms. VS Code was checked on the earlier Rust build. Scratch inputs and saved documents were checked independently; browser navigation and scrolling were exercised in disposable sessions. Full cross-account/session, multi-monitor and adversarial GUI tests remain open.
 
 ## How it works
 
