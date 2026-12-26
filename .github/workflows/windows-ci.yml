@@ -1,0 +1,59 @@
+name: Rust Windows checks
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'release/**', 'experiment/**']
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  rust-contracts:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Unit tests and privacy-remapped executable
+        shell: pwsh
+        run: |
+          cargo +1.100.0 test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./build.ps1 -OutputDirectory artifacts/ci
+      - name: Protocol, input matrix and isolated IPC
+        shell: pwsh
+        run: |
+          python -B tests/test_gesture_contracts.py --exe artifacts/ci/fast-desktop.exe --evidence artifacts/ci/contracts.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tests/test_invalid_matrix.py --ack-no-daemon --exe artifacts/ci/fast-desktop.exe --evidence artifacts/ci/matrix.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tests/test_ipc_repeat.py --exe artifacts/ci/fast-desktop.exe --evidence artifacts/ci/ipc.json --runs 40 --workers 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash artifacts/ci/fast-desktop.exe -Algorithm SHA256).Hash
+          python -B tests/test_rust_release_privacy.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tests/test_rust_release_privacy.py --exe artifacts/ci/fast-desktop.exe --expected-sha256 $hash
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B package_rust.py --exe artifacts/ci/fast-desktop.exe --expected-sha256 $hash --output artifacts/ci-release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.x'
+          package-manager-cache: false
+      - name: Independent SDK checks
+        shell: pwsh
+        run: |
+          Push-Location tests/sdk-client
+          npm ci --ignore-scripts --no-fund --no-audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          node tests/sdk-client/smoke.mjs artifacts/ci/fast-desktop.exe artifacts/ci/sdk-smoke.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/sdk-client/stress.mjs artifacts/ci/fast-desktop.exe artifacts/ci/sdk-stress.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,0 +1,17 @@
+# Keep exact reviewed Rust and fixture source bytes for build evidence.
+*.rs -text
+*.toml -text
+Cargo.lock -text
+*.cs -text
+*.csproj -text
+THIRD_PARTY_NOTICES.md -text
+third-party-notices/** -text
+
+# GitHub language breakdown reflects product code, not test or distribution tooling.
+third-party-notices/** linguist-vendored=true
+THIRD_PARTY_NOTICES.md linguist-documentation=true
+tests/** linguist-detectable=false
+benchmarks/** linguist-detectable=false
+dist/** linguist-detectable=false
+package_rust.py linguist-detectable=false
+build.ps1 linguist-detectable=false
